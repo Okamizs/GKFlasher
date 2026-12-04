@@ -35,6 +35,7 @@ class Machine:
         self.flash_cmds = []          # (command, address) the block issued
         self.flash_bad = []           # writes that weren't part of a valid command
         self._seq = []
+        self._restore = {}
         self._fetch_in_flash = 0      # instructions executed from flash after a flash command
         uc.hook_add(UC_HOOK_MEM_WRITE, self._flash_write, begin=0x000000, end=0x1FFFFF)
         # the erase takes effect before the next read of the flash (the block's status polling)
@@ -45,12 +46,14 @@ class Machine:
 
     def _flash_write(self, uc, access, addr, size, value, _):
         v = value & 0xFF
+        # flash never stores a bus write as data (commands/stray writes alike); Unicorn applies the
+        # write after this hook, so put the old bytes back before the next flash read
+        self._restore.setdefault((addr, size), bytes(uc.mem_read(addr, size)))   # first (true) contents only
         self._seq.append((addr, v))
         seq = self._seq
         unlock = [(0x1554, 0xAA), (0xAA8, 0x55)]
         if seq[:2] != unlock[:len(seq[:2])]:
             self.flash_bad.append((hex(addr), hex(value))); self._seq = []
-            uc.mem_write(addr, uc.mem_read(addr, size))       # flash ignores stray writes
             return
         if len(seq) == 3 and seq[2] not in ((0x1554, 0x80), (0x1554, 0xA0)):
             self.flash_bad.append(('bad command', hex(addr), hex(value))); self._seq = []
@@ -67,6 +70,8 @@ class Machine:
             self._seq = []
 
     def settle_flash(self):
+        for (a, _), old in self._restore.items(): self.uc.mem_write(a, old)
+        self._restore.clear()
         e = getattr(self, '_erase', None)
         if e is None: return
         self._erase = None

@@ -227,7 +227,21 @@ def checksum (payload, start, stop, init):
 	checksum = crc16(payload[start:stop])
 	return checksum
 
+def sim2k141_offsets(payload):
+    '''SIM2K-141 (BK1 2.0T) calibration CRC-32, shaped like the SIMK types for front-ends that
+    look at cks_address: the 4-byte CRC is listed as two 2-byte halves.'''
+    from .sim2k141 import calibration_checksum
+    crc = calibration_checksum(payload)
+    if crc is None:
+        return None
+    return {'name': 'SIM2K-141 calibration CRC-32', 'sim2k141': crc, 'regions': [
+        {'name': 'Calibration CRC-32 (high word)', 'cks_address': crc['address']},
+        {'name': 'Calibration CRC-32 (low word)', 'cks_address': crc['address'] + 2}]}
+
 def detect_offsets(payload):
+    sim2k = sim2k141_offsets(payload)
+    if sim2k is not None:
+        return sim2k
     for cks_type in cks_types:
         if payload[cks_type['identification_flag_address']:cks_type['identification_flag_address']+2] != b'OK':
             continue
@@ -268,6 +282,17 @@ def correct_checksum (filename):
 		sys.exit(1)
 
 	print(cks_type['name'])
+
+	if 'sim2k141' in cks_type:
+		crc = cks_type['sim2k141']
+		print('[*] Regions: {}'.format(', '.join('{} - {}'.format(hex(a), hex(b)) for a, b in crc['regions'])))
+		print('[*] OK! Current calibration CRC-32 checksum: {}, new checksum: {}'.format(hex(crc['stored']), hex(crc['computed'])))
+		if (input('[?] Save to {}? [y/n]: '.format(filename)) == 'y'):
+			with open(filename, 'rb+') as file:
+				file.seek(crc['address'])
+				file.write(crc['computed'].to_bytes(4, 'big'))
+			print('[*] Done!')
+		sys.exit(1)
 
 	for region in cks_type['regions']:
 		print('[*] Calculating checksum for region {}'.format(region['name']))

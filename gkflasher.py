@@ -21,6 +21,8 @@ from flasher.mtos.asm import mtos_baudrate
 from flasher import bsl
 from flasher.kernel import KERNEL_TIMING
 from flasher.progress import transfer_summary
+from flasher import sim2k141
+from flasher.can_pacing import pace_isotp_tx
 from _version import __version__
 
 def strip (string):
@@ -91,6 +93,13 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 		print('[!] Error: {}'.format(exc))
 		return
 
+	if sim2k141.is_sim2k141(ecu) and flash_calibration:
+		crc = sim2k141.calibration_checksum(eeprom)
+		if crc is None or crc['stored'] != crc['computed']:
+			print('[!] Calibration CRC-32 is wrong or missing - correct it first: gkflasher.py --correct-checksum FILE')
+			return
+		print('[*] Calibration CRC-32 OK ({:#010x})'.format(crc['stored']))
+
 	if (input('[?] Ready to flash! Do you wish to continue? [y/n]: ') != 'y'):
 		print('[!] Aborting!')
 		return
@@ -156,139 +165,29 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET)).get_data()
 	ecu.bus.close()
 	
-def relogin (ecu, timeout: float = 20.0) -> None:
-	'''
-	After an ECUReset: back into the programming session and through security again. The ECU
-	refuses seeds for a few seconds after a reset (7F 27 37), so keep asking like PCMflash does.
-	'''
-	deadline = time.monotonic() + timeout
-	time.sleep(2.0)
-	while True:
-		try:
-			ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
-			ecu.security_access(AccessLevel.HYUNDAI_0x1)
-			print('[*] Logged in again')
-			return
-		except (kwp2000.Kwp2000NegativeResponseException, TimeoutException) as e:
-			if time.monotonic() > deadline:
-				raise
-			print('[*] Waiting for the ECU ({})'.format(e))
-			time.sleep(1.5)
-
 def cli_flash_layout (ecu, payloads: dict) -> None:
-	'''
-	Write with an explicit download layout (SIM2K-141), in the order and form PCMflash uses:
-	program (erase 0x00), calibration (erase 0x01), verify 0x02, ECUReset.
-	'''
-	layout = ecu.flash_layout
-	pre = layout.get('pre_program')
-	if pre and 'pre_program' in payloads:
-		payload = payloads['pre_program']
-		print('[*] Start routine {} (prepare programming block)'.format(hex(pre['erase_routine'])))
-		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(pre['erase_routine']))
-		print('[*] Loading {} bytes to {}'.format(len(payload), hex(pre['download_address'])))
-		with alive_bar(len(payload), unit='B') as bar:
-			write_memory(ecu, payload, pre['download_address'], len(payload), progress_callback=bar)
-		print('[*] Start routine {} (verify)'.format(hex(layout['verify_routine'])))
-		try:
-			ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(layout['verify_routine']))
-		except kwp2000.Kwp2000NegativeResponseException as e:
-			# PCMflash saw both 71 02 and 7F 31 22 here and carried on in both cases
-			print('[*] Verify answered {} - continuing, as the factory tool does'.format(e))
-		print('[*] ECU reset, then log in again')
-		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
-		relogin(ecu)
-
-	for name in ('program', 'calibration'):
-		if name not in payloads:
-			continue
-		block = layout[name]
-		payload = payloads[name]
-		print('[*] Start routine {} (erase {} section)'.format(hex(block['erase_routine']), name))
-		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(block['erase_routine']))
-		print('[*] Writing {} bytes of {} to {}'.format(len(payload), name, hex(block['download_address'])))
-		with alive_bar(len(payload), unit='B') as bar:
-			write_memory(ecu, payload, block['download_address'], len(payload), progress_callback=bar)
-
-	ecu.bus.transport.set_timeout(300)
-	print('[*] Start routine {} (verify blocks)'.format(hex(layout['verify_routine'])))
-	print('[*] Waiting for ECU...')
-	try:
-		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(layout['verify_routine']))
-	except kwp2000.Kwp2000NegativeResponseException as e:
-		print('[!] Verify failed: {}'.format(e))
-		print('[!] Did you correct the calibration CRC (sim2k_tool.py checksum --fix)?')
-		print('[!] Do NOT start the engine. Flash again (or flash your stock read) before turning the key off.')
-		return
-	print('[*] Verify OK')
-	if layout.get('reset_after_verify'):
-		print('[*] ECU reset')
-		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
-	print('[*] Done! Key off for 10 seconds before starting.')
+	'''SIM2K-141: write with the ECU's explicit download layout (flasher/sim2k141.py).'''
+	sim2k141.flash(ecu, payloads, log=print)
 
 def cli_read_with_reader (ecu, reader_filename: str, output_filename: str = None) -> None:
 	'''
 	SIM2K-141 full read. The stock firmware doesn't serve ReadMemoryByAddress, so - like the
-	factory tool - load a reader into the ECU first, reset into it and read 0x000000-0x200000:
-	  31 06 / 34 06 00 00 00 <size24> / 36... / 37 / 11 01 / 81 / 10 85 / 23 aaaaaa FE ... / 11 90
+	factory tool - load a reader into the ECU first, reset into it and read 0x000000-0x200000.
 	By default GKFlasher's own open reader (tools/sim2k141_reader) is used; --sim2k-reader picks
 	another block, e.g. one captured from a factory tool.
 	'''
-	import types
-	default = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'sim2k141_reader', 'sim2k141_open_reader.bin')
-	reader_filename = reader_filename or default
 	try:
-		reader = open(reader_filename, 'rb').read()
-	except FileNotFoundError:
-		print('[!] Reader not found: {} (use --sim2k-reader FILE)'.format(reader_filename))
+		sim2k141.load_reader(reader_filename)
+	except (OSError, ValueError) as e:
+		print('[!] {}'.format(e))
 		return
-	if (reader[0x3C:0x40] != bytes.fromhex('5AA556C9') or len(reader) > 0x1FFC0 or len(reader) % 4):
-		print('[!] {} doesn\'t look like a SIM2K-141 reader block (needs 5A A5 56 C9 at 0x3C, code at 0x40)'.format(reader_filename))
+	output_filename = output_filename or sim2k141.default_filename(ecu)
+	image = sim2k141.read(ecu, log=print, reader_filename=reader_filename)
+	if image is None:
 		return
-	print('[*] Reader: {} ({} bytes)'.format(os.path.basename(reader_filename), len(reader)))
-
-	size = ecu.get_eeprom_size_bytes()
-	try:
-		cal_id = strip(bytes(ecu.bus.execute(kwp2000.commands.ReadEcuIdentification(0x8E)).get_data())[1:].decode('ascii', 'replace'))
-	except kwp2000.Kwp2000NegativeResponseException:
-		cal_id = 'SIM2K141'
-	output_filename = output_filename or '{}_{}.bin'.format(cal_id, datetime.now().strftime('%Y-%m-%d_%H%M'))
-
-	ecu.bus._stop_keepalive()
-	ecu.bus.transport.set_timeout(12)
-	print('[*] Start routine 0x06 (prepare reader download)')
-	ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(0x06))
-	print('[*] Loading the reader ({} bytes)'.format(len(reader)))
-	write_memory(ecu, reader, 0x060000, len(reader))
-	print('[*] ECU reset into the reader')
-	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
-	time.sleep(1.0)
-	ecu.bus.execute(kwp2000.commands.StartCommunication())
-	ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
-	ecu.bus.transport.set_timeout(KWP_RESPONSE_TIMEOUT)
-
-	print('[*] Reading 0x000000 to {}'.format(hex(size)))
-	image = bytearray()
-	started_at = time.monotonic()
-	with alive_bar(size, unit='B') as bar:
-		for address in range(0, size, 254):
-			chunk = min(254, size - address)
-			try:
-				image += ecu.read_memory_by_address(offset=address, size=chunk)
-			except (kwp2000.Kwp2000Exception, TimeoutException) as e:
-				print('[!] Read failed at {}: {}. Nothing saved. Key off 10 s and try again.'.format(hex(address), e))
-				return
-			bar(chunk)
-
 	with open(output_filename, 'wb') as file:
-		file.write(bytes(image))
-	print(transfer_summary('Read', len(image), started_at))
+		file.write(image)
 	print('[*] Saved to {}'.format(os.path.abspath(output_filename)))
-	print('[*] Leaving the reader (11 90)')
-	try:
-		ecu.bus.execute(kwp2000.commands.ECUReset(types.SimpleNamespace(value=0x90)))
-	except (kwp2000.Kwp2000Exception, TimeoutException):
-		pass
 	print('[*] Done! Key off for 10 seconds before starting.')
 
 def cli_clear_adaptive_values (ecu):
@@ -482,25 +381,6 @@ def select_device (interface: str, bus_type: Bus) -> DeviceABC:
 		if 1 <= index <= len(devices):
 			return devices[index - 1]
 		print('Enter a number from 1 to {}.'.format(len(devices)))
-
-def pace_isotp_tx (stmin_ms) -> None:
-	'''
-	Keep at least stmin_ms between the consecutive frames WE send, whatever the ECU's flow
-	control allows. Serial-line adapters (CANable/slcan) take frames faster over USB than
-	500 kbit/s CAN drains them; pacing keeps their transmit queue from overflowing mid-flash.
-	'''
-	if not stmin_ms:
-		return
-	import isotp
-	import gkbus.channel.isotp_link as isotp_link
-	base = isotp.TransportLayer
-	class PacedTransportLayer(base):
-		def __init__ (self, *args, params=None, **kwargs):
-			params = dict(params or {})
-			params['override_receiver_stmin'] = stmin_ms / 1000
-			super().__init__(*args, params=params, **kwargs)
-	isotp_link.isotp.TransportLayer = PacedTransportLayer
-	print('[*] ISO-TP transmit pacing: {} ms between frames'.format(stmin_ms))
 
 def initialize_bus (protocol: str, protocol_config: dict) -> tuple[DeviceABC, kwp2000.Kwp2000Protocol]:
 	bus_type = Bus(protocol)

@@ -32,6 +32,8 @@ from flasher.mtos.handler import mtos_handler, MTOS_MODES, WRITE_MODES
 from flasher import bsl
 from flasher.kernel import KERNEL_TIMING, available_filename
 from flasher.progress import Progress as TransferProgress, transfer_summary
+from flasher import sim2k141
+from flasher.can_pacing import pace_isotp_tx
 
 BUS_NAMES = {Bus.KLINE: 'K-Line', Bus.CANBUS: 'CAN bus'}
 
@@ -394,13 +396,16 @@ class Ui(QtWidgets.QMainWindow):
 	# @todo: not ideal, but its a bridge towards moving this completely to the ECU class. it was a mess
 	def get_desired_baudrate (self) -> DesiredBaudrate:
 		baudrate_index = self.baudratesBox.currentData()
-		if self.baudratesBox.isEnabled() and baudrate_index == -1:
+		# GK Tuner's bridge passes a plain holder with only currentData(); treat it as enabled
+		is_enabled = getattr(self.baudratesBox, 'isEnabled', lambda: True)()
+		baudrates = getattr(self, '_baudrates', BAUDRATES)
+		if is_enabled and baudrate_index == -1:
 			return DesiredBaudrate(index=-1, baudrate=None)
-		if (not self.baudratesBox.isEnabled()
+		if (not is_enabled
 		or baudrate_index == -1
-		or self._baudrates.get(baudrate_index) == 10400):
+		or baudrates.get(baudrate_index) == 10400):
 			return DesiredBaudrate(index=None, baudrate=10400)
-		return DesiredBaudrate(index=baudrate_index, baudrate=self._baudrates[baudrate_index])
+		return DesiredBaudrate(index=baudrate_index, baudrate=baudrates[baudrate_index])
 
 	def progress_callback(self, value):
 		if len(value) > 2:
@@ -471,6 +476,9 @@ class Ui(QtWidgets.QMainWindow):
 
 		self.device = device
 		if bus_type == Bus.CANBUS:
+			if getattr(device, 'interface', None) == 'slcan':
+				# CANable & co. take frames over USB faster than 500 kbit/s CAN drains them
+				pace_isotp_tx(config['canbus'].get('slcan_tx_stmin_ms', 1), log_callback.emit)
 			channel = device.canbus(config['canbus']['bitrate'])
 			transport = Kwp2000OverCanTransport(channel, tx_id=config['canbus']['tx_id'], rx_id=config['canbus']['rx_id'])
 		else:
@@ -487,7 +495,9 @@ class Ui(QtWidgets.QMainWindow):
 		self.bus.init(StartCommunication(), keepalive_command=TesterPresent(ResponseType.REQUIRED), keepalive_delay=2)
 
 		if desired_baudrate is None:
-			desired_baudrate = self.get_desired_baudrate()
+			# CAN has no session speed (the GUI disables the box for it; front-ends may not)
+			desired_baudrate = (DesiredBaudrate(index=None, baudrate=10400) if bus_type == Bus.CANBUS
+				else self.get_desired_baudrate())
 		automatic_baudrate = bus_type == Bus.KLINE and desired_baudrate.index == -1
 		if automatic_baudrate:
 			desired_baudrate = DesiredBaudrate(index=None, baudrate=10400)
@@ -637,6 +647,9 @@ class Ui(QtWidgets.QMainWindow):
 			log_callback.emit('[!] Error: {}'.format(exc))
 			return
 
+		if sim2k141.is_sim2k141(ecu):
+			return self.gui_flash_sim2k141(ecu, eeprom, payloads, flash_calibration, log_callback, progress_callback)
+
 		prepare_write_memory(ecu)
 		ecu.bus._stop_keepalive()
 		ecu.bus.transport.set_timeout(12)  # Erase timeout; verification has its own longer wait.
@@ -706,8 +719,72 @@ class Ui(QtWidgets.QMainWindow):
 		except TimeoutException: 
 			pass # response is not guaranteed
 
-	def read_calibration_zone (self, progress_callback, log_callback):
+	def gui_flash_sim2k141 (self, ecu: ECU, eeprom: bytes, payloads: dict, flash_calibration: bool, log_callback, progress_callback):
+		'''SIM2K-141: refuse a wrong calibration CRC (the ECU would not verify it), then write.'''
+		if flash_calibration:
+			crc = sim2k141.calibration_checksum(eeprom)
+			if crc is None:
+				raise RuntimeError('No SIM2K-141 calibration header in this file - is it a 691 calibration? Nothing was written.')
+			if crc['stored'] != crc['computed']:
+				log_callback.emit('[!] Calibration CRC-32 is wrong: stored {:#010x}, should be {:#010x}.'.format(crc['stored'], crc['computed']))
+				# raised, so front-ends report a failure rather than a completed operation
+				raise RuntimeError('Calibration checksum is wrong - correct it first (Correct checksum). Nothing was written.')
+			log_callback.emit('[*] Calibration CRC-32 OK ({:#010x})'.format(crc['stored']))
+		prepare_write_memory(ecu)
+		ecu.bus._stop_keepalive()
+		ecu.bus.transport.set_timeout(12)
+		if not sim2k141.flash(ecu, payloads, log_callback.emit, progress_callback):
+			raise RuntimeError('The ECU did not verify the new blocks. Do not start the engine - flash again before turning the key off.')
+		self.send_notification('Flashing finished', 'Turn off your ignition for 10 seconds')
+
+	def gui_read_sim2k141 (self, ecu: ECU, address_start: int, address_stop: int, log_callback, progress_callback):
+		'''SIM2K-141: the stock firmware can't read memory, so read through the reader block.'''
+		output_filename = self.readingFileInput.text() or sim2k141.default_filename(ecu)
+		try:
+			image = sim2k141.read(ecu, log_callback.emit, progress_callback, address_start=0, address_stop=ecu.get_eeprom_size_bytes())
+		except (OSError, ValueError) as e:
+			raise RuntimeError(str(e))
+		if image is None:
+			raise RuntimeError('Read failed - nothing was saved. Key off for 10 seconds and try again.')
+		if (address_start, address_stop) != (0, len(image)):
+			# a zone read keeps the full-size layout, like the other ECUs' zone reads
+			image = bytes([0xFF] * address_start) + image[address_start:address_stop] + bytes([0xFF] * (len(image) - address_stop))
+		with open(output_filename, 'wb') as file:
+			file.write(image)
+		log_callback.emit('[*] Saved to {}'.format(os.path.abspath(output_filename)))
+		log_callback.emit('[*] Done! Key off for 10 seconds before starting.')
+		self.send_notification('Reading finished', 'Saved to {}'.format(os.path.abspath(output_filename)))
+
+	def _sim2k141_read (self, progress_callback, log_callback, zone: str | None) -> bool:
+		'''Shared by the three read buttons. Returns False when the ECU isn't a SIM2K-141.'''
 		ecu = self.initialize_ecu(log_callback)
+		if (ecu == False):
+			self._close_bus(log_callback)
+			return True
+		if not sim2k141.is_sim2k141(ecu):
+			self._pending_ecu = ecu
+			return False
+		try:
+			if zone is None:
+				start, stop = 0, ecu.get_eeprom_size_bytes()
+			else:
+				block = ecu.flash_layout[zone]
+				start, stop = block['file_offset'], block['file_offset'] + block['size']
+			self.gui_read_sim2k141(ecu, start, stop, log_callback, progress_callback)
+		finally:
+			# the reader has already left the session (11 90); don't send a DEFAULT session to it
+			self._close_bus(log_callback)
+		return True
+
+	def _take_ecu (self, log_callback):
+		ecu = getattr(self, '_pending_ecu', None)
+		self._pending_ecu = None
+		return ecu if ecu is not None else self.initialize_ecu(log_callback)
+
+	def read_calibration_zone (self, progress_callback, log_callback):
+		if self._sim2k141_read(progress_callback, log_callback, 'calibration'):
+			return
+		ecu = self._take_ecu(log_callback)
 		
 		if (ecu == False):
 			self._close_bus(log_callback)
@@ -729,7 +806,9 @@ class Ui(QtWidgets.QMainWindow):
 		self.disconnect_ecu(ecu)
 
 	def read_program_zone (self, progress_callback, log_callback):
-		ecu = self.initialize_ecu(log_callback)
+		if self._sim2k141_read(progress_callback, log_callback, 'program'):
+			return
+		ecu = self._take_ecu(log_callback)
 		
 		if (ecu == False):
 			self._close_bus(log_callback)
@@ -747,7 +826,9 @@ class Ui(QtWidgets.QMainWindow):
 		self.disconnect_ecu(ecu)
 
 	def full_read (self, progress_callback, log_callback):
-		ecu = self.initialize_ecu(log_callback)
+		if self._sim2k141_read(progress_callback, log_callback, None):
+			return
+		ecu = self._take_ecu(log_callback)
 		
 		if (ecu == False):
 			self._close_bus(log_callback)
@@ -815,6 +896,10 @@ class Ui(QtWidgets.QMainWindow):
 			log_callback.emit('            [ASCII]: {}'.format(value_ascii))
 			log_callback.emit('')
 
+		if sim2k141.is_sim2k141(ecu):
+			# SIMK's immo routine id isn't mapped on this ECU; don't send it
+			return self.disconnect_ecu(ecu)
+
 		ecu.bus.execute(ecu.get_desired_baudrate().session_command(DiagnosticSession.DEFAULT))
 		try:
 			immo_data = ecu.bus.execute(StartRoutineByLocalIdentifier(Routine.QUERY_IMMO_INFO.value)).get_data()
@@ -849,6 +934,19 @@ class Ui(QtWidgets.QMainWindow):
 			self.log('[!] Error: Calibration zone not detected.')
 			return
 		self.log(cks_type['name'])
+
+		if 'sim2k141' in cks_type:
+			crc = cks_type['sim2k141']
+			message = 'Current calibration CRC-32 checksum: {}, new checksum: {}'.format(hex(crc['stored']), hex(crc['computed']))
+			self.log('[*] ' + message)
+			if QMessageBox.question(self, 'Save checksum to file?', message + '\nSave?',
+					QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+				self.log('[*] Saving to {}'.format(filename))
+				with open(filename, 'rb+') as file:
+					file.seek(crc['address'])
+					file.write(crc['computed'].to_bytes(4, 'big'))
+			self.log('[*] Done!')
+			return
 
 		for region in cks_type['regions']:
 			self.log('[*] Calculating checksum for region {}'.format(region['name']))
