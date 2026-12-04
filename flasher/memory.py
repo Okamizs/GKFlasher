@@ -65,6 +65,9 @@ def prepare_flash_payloads(ecu: ECU, image: bytes, flash_calibration=True, flash
 			if all(byte == 0xFF for byte in payload):
 				raise ValueError('The selected {} region is empty. Check the ECU type and BIN file.'.format(name))
 			payloads[name] = payload
+			pre = layout.get('pre_program') if name == 'program' else None
+			if pre:
+				payloads['pre_program'] = image[pre['file_offset']:pre['file_offset'] + pre['size']]
 			continue
 		region = ecu.get_region(name).write
 		start = ecu.calculate_bin_offset(region.address)

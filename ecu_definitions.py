@@ -292,6 +292,11 @@ ECU_IDENTIFICATION_TABLE = [
 					'file_offset': 0x80000, 'size': 0x14FFC0},
 				'verify_routine': 0x02,
 				'reset_after_verify': True,
+				# Full writes only: PCMflash first loads 0x20000-0x3FFC0 of the image through routine
+				# 0x06 / download target 0x06, verifies, resets and logs in again before erasing the
+				# program. Probably a programming helper. Calibration-only writes work without it.
+				'pre_program': {'erase_routine': 0x06, 'download_address': 0x060000,
+					'file_offset': 0x20000, 'size': 0x1FFC0},
 			}
 		}
 	},

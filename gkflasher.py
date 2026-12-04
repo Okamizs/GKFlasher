@@ -156,12 +156,49 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET)).get_data()
 	ecu.bus.close()
 	
+def relogin (ecu, timeout: float = 20.0) -> None:
+	'''
+	After an ECUReset: back into the programming session and through security again. The ECU
+	refuses seeds for a few seconds after a reset (7F 27 37), so keep asking like PCMflash does.
+	'''
+	deadline = time.monotonic() + timeout
+	time.sleep(2.0)
+	while True:
+		try:
+			ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
+			ecu.security_access(AccessLevel.HYUNDAI_0x1)
+			print('[*] Logged in again')
+			return
+		except (kwp2000.Kwp2000NegativeResponseException, TimeoutException) as e:
+			if time.monotonic() > deadline:
+				raise
+			print('[*] Waiting for the ECU ({})'.format(e))
+			time.sleep(1.5)
+
 def cli_flash_layout (ecu, payloads: dict) -> None:
 	'''
 	Write with an explicit download layout (SIM2K-141), in the order and form PCMflash uses:
 	program (erase 0x00), calibration (erase 0x01), verify 0x02, ECUReset.
 	'''
 	layout = ecu.flash_layout
+	pre = layout.get('pre_program')
+	if pre and 'pre_program' in payloads:
+		payload = payloads['pre_program']
+		print('[*] Start routine {} (prepare programming block)'.format(hex(pre['erase_routine'])))
+		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(pre['erase_routine']))
+		print('[*] Loading {} bytes to {}'.format(len(payload), hex(pre['download_address'])))
+		with alive_bar(len(payload), unit='B') as bar:
+			write_memory(ecu, payload, pre['download_address'], len(payload), progress_callback=bar)
+		print('[*] Start routine {} (verify)'.format(hex(layout['verify_routine'])))
+		try:
+			ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(layout['verify_routine']))
+		except kwp2000.Kwp2000NegativeResponseException as e:
+			# PCMflash saw both 71 02 and 7F 31 22 here and carried on in both cases
+			print('[*] Verify answered {} - continuing, as the factory tool does'.format(e))
+		print('[*] ECU reset, then log in again')
+		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+		relogin(ecu)
+
 	for name in ('program', 'calibration'):
 		if name not in payloads:
 			continue
