@@ -740,8 +740,12 @@ class Ui(QtWidgets.QMainWindow):
 	def gui_read_sim2k141 (self, ecu: ECU, address_start: int, address_stop: int, log_callback, progress_callback):
 		'''SIM2K-141: the stock firmware can't read memory, so read through the reader block.'''
 		output_filename = self.readingFileInput.text() or sim2k141.default_filename(ecu)
+		# a reader block you supply (sim2k141_reader.bin next to gui.py) wins over the bundled open reader
+		local_reader = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sim2k141_reader.bin')
+		reader_filename = local_reader if os.path.isfile(local_reader) else None
 		try:
-			image = sim2k141.read(ecu, log_callback.emit, progress_callback, address_start=0, address_stop=ecu.get_eeprom_size_bytes())
+			image = sim2k141.read(ecu, log_callback.emit, progress_callback, reader_filename=reader_filename,
+				address_start=0, address_stop=ecu.get_eeprom_size_bytes())
 		except (OSError, ValueError) as e:
 			raise RuntimeError(str(e))
 		if image is None:
