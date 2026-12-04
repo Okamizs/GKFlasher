@@ -51,8 +51,20 @@ def prepare_flash_payloads(ecu: ECU, image: bytes, flash_calibration=True, flash
 		raise ValueError('BIN size does not match the selected ECU. Check the ECU type and BIN file.')
 
 	payloads = {}
+	layout = getattr(ecu, 'flash_layout', None)
 	for name, selected in (('program', flash_program), ('calibration', flash_calibration)):
 		if not selected:
+			continue
+		if layout is not None:
+			# explicit layout: the exact slice the factory tool downloads, nothing trimmed
+			block = layout[name]
+			start, stop = block['file_offset'], block['file_offset'] + block['size']
+			if not 0 <= start < stop <= len(image):
+				raise ValueError('BIN does not contain the selected {} region. Check the ECU type.'.format(name))
+			payload = image[start:stop]
+			if all(byte == 0xFF for byte in payload):
+				raise ValueError('The selected {} region is empty. Check the ECU type and BIN file.'.format(name))
+			payloads[name] = payload
 			continue
 		region = ecu.get_region(name).write
 		start = ecu.calculate_bin_offset(region.address)

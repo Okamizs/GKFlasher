@@ -260,6 +260,41 @@ ECU_IDENTIFICATION_TABLE = [
 			}
 		}
 	},
+	{
+		# Genesis Coupe 2.0T (BK1) SIM2K-141, PowerPC, software CA691H20 (K0C0RH2D, K9T0RH2C, ...).
+		# Identified with ReadEcuIdentification 0x8C ('KR772852_C02'): the stock firmware is not
+		# expected to answer ReadMemoryByAddress (PCMflash installs its own reader first).
+		# Layout and sequence taken from complete, lossless CAN captures of PCMflash writes
+		# (Dec 2026): erase cal 0x01 / program 0x00, RequestDownload <addr24> 00 <size24>,
+		# 254-byte TransferData, RequestTransferExit, verify 0x02, ECUReset.
+		'offset': 0x840040,
+		'kwp_identification': {'option': 0x8C, 'expected': [b'KR772852']},
+		'expected': [b'CA691'],
+		'ecu': {
+			'name': 'SIM2K-141 (Genesis Coupe 2.0T BK1)',
+			'eeprom_size_bytes': 0x200000,	# full 2 MiB image, file offset = ECU address - 0x800000
+			'bin_offset': -0x800000,
+			'regions': {
+				'calibration': {
+					'read': {'address': 0x840000, 'size': 0x1CC00},
+					'write': {'address': 0x840000, 'size': 0x1CC00}
+				},
+				'program': {
+					'read': {'address': 0x880000, 'size': 0x14FFC0},
+					'write': {'address': 0x880000, 'size': 0x14FFC0}
+				}
+			},
+			'flash_layout': {
+				# file_offset/size: slice of the 2 MiB image sent, byte for byte, as PCMflash does
+				'calibration': {'erase_routine': 0x01, 'download_address': 0x840000,
+					'file_offset': 0x40000, 'size': 0x1CC00},
+				'program': {'erase_routine': 0x00, 'download_address': 0x280000,
+					'file_offset': 0x80000, 'size': 0x14FFC0},
+				'verify_routine': 0x02,
+				'reset_after_verify': True,
+			}
+		}
+	},
 ]
 
 

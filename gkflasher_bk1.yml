@@ -1,0 +1,15 @@
+# Genesis Coupe 2.0T (BK1) SIM2K-141 over a CANable2 (slcan) on macOS.
+# The launcher fills in the serial port with -i slcan:/dev/cu.usbmodemXXXX
+protocol: 'canbus'
+canbus:
+  interface: 'slcan:/dev/cu.usbmodem'
+  bitrate: 500000
+  tx_id: 0x7e0
+  rx_id: 0x7e8
+  # pace our consecutive frames so the CANable's transmit queue can't overflow mid-flash
+  tx_stmin_ms: 1
+kline:
+  interface: '/dev/ttyUSB0'
+  baudrate: 10400
+  tx_id: 0x11
+  rx_id: 0xF1

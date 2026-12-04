@@ -99,6 +99,9 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 	ecu.bus._stop_keepalive()
 	ecu.bus.transport.set_timeout(12)  # Erase can take longer than ordinary diagnostics.
 
+	if getattr(ecu, 'flash_layout', None) is not None:
+		return cli_flash_layout(ecu, payloads)
+
 	if flash_program:
 		print('[*] start routine 0x00 (erase program code section)')
 		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(Routine.ERASE_PROGRAM.value))
@@ -153,6 +156,39 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET)).get_data()
 	ecu.bus.close()
 	
+def cli_flash_layout (ecu, payloads: dict) -> None:
+	'''
+	Write with an explicit download layout (SIM2K-141), in the order and form PCMflash uses:
+	program (erase 0x00), calibration (erase 0x01), verify 0x02, ECUReset.
+	'''
+	layout = ecu.flash_layout
+	for name in ('program', 'calibration'):
+		if name not in payloads:
+			continue
+		block = layout[name]
+		payload = payloads[name]
+		print('[*] Start routine {} (erase {} section)'.format(hex(block['erase_routine']), name))
+		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(block['erase_routine']))
+		print('[*] Writing {} bytes of {} to {}'.format(len(payload), name, hex(block['download_address'])))
+		with alive_bar(len(payload), unit='B') as bar:
+			write_memory(ecu, payload, block['download_address'], len(payload), progress_callback=bar)
+
+	ecu.bus.transport.set_timeout(300)
+	print('[*] Start routine {} (verify blocks)'.format(hex(layout['verify_routine'])))
+	print('[*] Waiting for ECU...')
+	try:
+		ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(layout['verify_routine']))
+	except kwp2000.Kwp2000NegativeResponseException as e:
+		print('[!] Verify failed: {}'.format(e))
+		print('[!] Did you correct the calibration CRC (sim2k_tool.py checksum --fix)?')
+		print('[!] Do NOT start the engine. Flash again (or flash your stock read) before turning the key off.')
+		return
+	print('[*] Verify OK')
+	if layout.get('reset_after_verify'):
+		print('[*] ECU reset')
+		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+	print('[*] Done! Key off for 10 seconds before starting.')
+
 def cli_clear_adaptive_values (ecu):
 	print('[*] Clearing adaptive values.. ', end='')
 	ecu.clear_adaptive_values()
@@ -181,7 +217,7 @@ def cli_read_dtcs (ecu):
 		print('[*] DTC: P{} ({})'.format(f"{dtc:04x}", bin(status)))
 
 def load_config (config_filename):
-	return yaml.safe_load(open('gkflasher.yml'))
+	return yaml.safe_load(open(config_filename))
 
 def load_arguments ():
 	parser = argparse.ArgumentParser(prog='GKFlasher v{}'.format(__version__))
@@ -344,12 +380,32 @@ def select_device (interface: str, bus_type: Bus) -> DeviceABC:
 			return devices[index - 1]
 		print('Enter a number from 1 to {}.'.format(len(devices)))
 
+def pace_isotp_tx (stmin_ms) -> None:
+	'''
+	Keep at least stmin_ms between the consecutive frames WE send, whatever the ECU's flow
+	control allows. Serial-line adapters (CANable/slcan) take frames faster over USB than
+	500 kbit/s CAN drains them; pacing keeps their transmit queue from overflowing mid-flash.
+	'''
+	if not stmin_ms:
+		return
+	import isotp
+	import gkbus.channel.isotp_link as isotp_link
+	base = isotp.TransportLayer
+	class PacedTransportLayer(base):
+		def __init__ (self, *args, params=None, **kwargs):
+			params = dict(params or {})
+			params['override_receiver_stmin'] = stmin_ms / 1000
+			super().__init__(*args, params=params, **kwargs)
+	isotp_link.isotp.TransportLayer = PacedTransportLayer
+	print('[*] ISO-TP transmit pacing: {} ms between frames'.format(stmin_ms))
+
 def initialize_bus (protocol: str, protocol_config: dict) -> tuple[DeviceABC, kwp2000.Kwp2000Protocol]:
 	bus_type = Bus(protocol)
 	device = select_device(protocol_config['interface'], bus_type)
 	print('[*] Interface: {}'.format(device.description()))
 
 	if bus_type == Bus.CANBUS:
+		pace_isotp_tx(protocol_config.get('tx_stmin_ms'))
 		channel = device.canbus(protocol_config['bitrate'])
 		transport = Kwp2000OverCanTransport(channel, tx_id=protocol_config['tx_id'], rx_id=protocol_config['rx_id'])
 	else:
@@ -471,14 +527,26 @@ def main(bus: kwp2000.Kwp2000Protocol, args):
 	ecu.diagnostic_session_type = kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING
 	ecu.access_level = AccessLevel.HYUNDAI_0x1
 
-	print('[*] Trying to find calibration..')
-	
-	try:
-		description, calibration = ecu.get_calibration_description(), ecu.get_calibration()
-		print('[*] Found! Description: {}, calibration: {}'.format(description, calibration))
-	except kwp2000.Kwp2000NegativeResponseException:
-		if (input('[!] Failed! Do you want to continue? [y/n]: ') != 'y'):
+	if getattr(ecu, 'flash_layout', None) is not None:
+		# SIM2K-141: no memory reads in the stock firmware; identify via ReadEcuIdentification
+		try:
+			ident = bytes(bus.execute(kwp2000.commands.ReadEcuIdentification(0x8C)).get_data())[1:]
+			print('[*] ECU identification 0x8C: {}'.format(strip(ident.decode('ascii', 'replace'))))
+		except kwp2000.Kwp2000NegativeResponseException:
+			pass
+		if args.read or args.read_calibration or args.read_program:
+			print('[!] Reading is not supported on {} yet: the stock firmware does not serve '
+				'ReadMemoryByAddress. Use PCMflash to read for now.'.format(ecu.get_name()))
 			return
+	else:
+		print('[*] Trying to find calibration..')
+
+		try:
+			description, calibration = ecu.get_calibration_description(), ecu.get_calibration()
+			print('[*] Found! Description: {}, calibration: {}'.format(description, calibration))
+		except kwp2000.Kwp2000NegativeResponseException:
+			if (input('[!] Failed! Do you want to continue? [y/n]: ') != 'y'):
+				return
 
 	if (args.immo):
 		return cli_immo(ecu)
@@ -496,7 +564,9 @@ def main(bus: kwp2000.Kwp2000Protocol, args):
 			print('            [ASCII]: {}'.format(value_ascii))
 			print('')
 
-		cli_immo_info(ecu)
+		if getattr(ecu, 'flash_layout', None) is None:
+			# SIMK routine ids; not mapped on SIM2K-141, so don't send them there
+			cli_immo_info(ecu)
 
 	eeprom_size = ecu.get_eeprom_size_bytes()
 

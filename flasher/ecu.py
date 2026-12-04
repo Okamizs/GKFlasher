@@ -216,13 +216,20 @@ class ECU:
 		name: str, 
 		eeprom_size_bytes: int,
 		bin_offset: int,
-		regions: dict
+		regions: dict,
+		flash_layout: dict | None = None
 		):
 		self.name = name
 		self.eeprom_size_bytes = eeprom_size_bytes
 		self.bin_offset = bin_offset
 		self.regions = regions
 		self.desired_baudrate = DesiredBaudrate(index=None, baudrate=10400)
+		# explicit download layout (SIM2K-141): exact addresses/sizes, no SIMK +16/-16 or trimming
+		self.flash_layout = flash_layout
+		if flash_layout is not None:
+			# these ECUs don't serve ReadMemoryByAddress before a reader is installed:
+			# skip the compression capability probe, which reads memory
+			self.kwp_compression = False
 
 	def get_name (self) -> str:
 		return self.name 
@@ -411,7 +418,23 @@ def calibration_identification(read, size: int, layout: ECU | None = None) -> st
 
 
 def identify_ecu (bus: kwp2000.Kwp2000Protocol) -> ECU:
+	# ECUs identified by ReadEcuIdentification first: no memory reads for those
 	for ecu_identifier in ECU_IDENTIFICATION_TABLE:
+		kwp_id = ecu_identifier.get('kwp_identification')
+		if not kwp_id:
+			continue
+		try:
+			data = bytes(bus.execute(kwp2000.commands.ReadEcuIdentification(kwp_id['option']), retries=1).get_data())[1:]
+		except (kwp2000.Kwp2000NegativeResponseException, TimeoutException):
+			continue
+		if any(data.startswith(expected) for expected in kwp_id['expected']):
+			ecu = ECU(**ecu_identifier['ecu'])
+			ecu.set_bus(bus)
+			return ecu
+
+	for ecu_identifier in ECU_IDENTIFICATION_TABLE:
+		if ecu_identifier.get('kwp_identification'):
+			continue
 		try:
 			result = bus.execute(kwp2000.commands.ReadMemoryByAddress(offset=ecu_identifier['offset'], size=len(ecu_identifier['expected'][0])), retries=2).get_data()
 		except kwp2000.Kwp2000NegativeResponseException:
