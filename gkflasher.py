@@ -231,19 +231,21 @@ def cli_read_with_reader (ecu, reader_filename: str, output_filename: str = None
 	SIM2K-141 full read. The stock firmware doesn't serve ReadMemoryByAddress, so - like the
 	factory tool - load a reader into the ECU first, reset into it and read 0x000000-0x200000:
 	  31 06 / 34 06 00 00 00 <size24> / 36... / 37 / 11 01 / 81 / 10 85 / 23 aaaaaa FE ... / 11 90
-	The reader is not part of GKFlasher: pass the 5320-byte block captured from your own tool
-	(the _dl1.bin a flash_sniff capture of a read produces) with --sim2k-reader.
+	By default GKFlasher's own open reader (tools/sim2k141_reader) is used; --sim2k-reader picks
+	another block, e.g. one captured from a factory tool.
 	'''
 	import types
-	reader_filename = reader_filename or 'sim2k141_reader.bin'
+	default = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'sim2k141_reader', 'sim2k141_open_reader.bin')
+	reader_filename = reader_filename or default
 	try:
 		reader = open(reader_filename, 'rb').read()
 	except FileNotFoundError:
 		print('[!] Reader not found: {} (use --sim2k-reader FILE)'.format(reader_filename))
 		return
-	if len(reader) != 0x14C8 or reader[:4] != bytes.fromhex('5AA556C9'):
-		print('[!] {} doesn\'t look like the SIM2K-141 reader (expected 5320 bytes starting 5A A5 56 C9)'.format(reader_filename))
+	if (reader[0x3C:0x40] != bytes.fromhex('5AA556C9') or len(reader) > 0x1FFC0 or len(reader) % 4):
+		print('[!] {} doesn\'t look like a SIM2K-141 reader block (needs 5A A5 56 C9 at 0x3C, code at 0x40)'.format(reader_filename))
 		return
+	print('[*] Reader: {} ({} bytes)'.format(os.path.basename(reader_filename), len(reader)))
 
 	size = ecu.get_eeprom_size_bytes()
 	try:
@@ -348,7 +350,7 @@ def load_arguments ():
 	parser.add_argument('-s', '--address-start', help='Offset to start reading/flashing from.', type=lambda x: int(x,0))
 	parser.add_argument('-e', '--address-stop', help='Offset to stop reading/flashing at.', type=lambda x: int(x,0))
 	parser.add_argument('-c', '--config', help='Config filename', default='gkflasher.yml')
-	parser.add_argument('--sim2k-reader', help='SIM2K-141: reader block (5320 bytes) to load before a read', default=None)
+	parser.add_argument('--sim2k-reader', help='SIM2K-141: reader block to load before a read (default: the bundled open reader)', default=None)
 	parser.add_argument('-v', '--verbose', action='count', default=0)
 	parser.add_argument('--immo', action='store_true')
 	parser.add_argument('--rsw-boot1', help='Flash Boot1 using RSW bootstrap')

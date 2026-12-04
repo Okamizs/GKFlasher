@@ -59,7 +59,7 @@ def ecu():
         elif sid == 0x11:
             if len(m) > 1 and m[1] == 0x90: STATE['in_reader'] = False; tx([0x51, 0x90])
             else:
-                STATE['in_reader'] = STATE['dl'] == 'reader' and len(STATE['reader']) == 0x14C8
+                STATE['in_reader'] = STATE['dl'] == 'reader' and STATE['reader'][0x3C:0x40] == bytes.fromhex('5AA556C9')
                 STATE['sec'] = False; STATE['resets'] += 1; STATE['lock_until'] = time.time() + 4; tx([0x51])
         else: tx([0x7F, sid, 0x11])
 
