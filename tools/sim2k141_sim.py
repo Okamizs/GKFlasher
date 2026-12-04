@@ -5,7 +5,8 @@ import sys, os, threading, time, runpy, io
 import can, isotp
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = []
-STATE = {'cal': bytearray(), 'prog': bytearray(), 'dl': None, 'sec': False, 'session': 0x81}
+STATE = {'cal': bytearray(), 'prog': bytearray(), 'reader': bytearray(), 'dl': None, 'sec': False, 'session': 0x81, 'in_reader': False}
+IMAGE = open(os.environ['IMG'], 'rb').read()
 
 def key(seed):
     k = 0x9360
@@ -33,22 +34,28 @@ def ecu():
         elif sid == 0x27 and m[1] == 2:
             ok = int.from_bytes(m[2:4], 'big') == key(0x4408); STATE['sec'] = ok
             tx([0x67, 2, 0x34] if ok else [0x7F, 0x27, 0x35])
-        elif sid == 0x23: tx([0x7F, 0x23, 0x33])          # assume stock fw refuses memory reads
+        elif sid == 0x23:
+            if not STATE['in_reader']: tx([0x7F, 0x23, 0x33]); continue      # stock fw refuses reads
+            a = int.from_bytes(m[1:4], 'big'); n = m[4]; tx([0x63] + list(IMAGE[a:a + n]))
         elif sid == 0x83: tx([0x7F, 0x83, 0x11])
         elif sid == 0x31:
             if not STATE['sec']: tx([0x7F, 0x31, 0x33]); continue
             tx([0x7F, 0x31, 0x78]); time.sleep(0.3)
             if m[1] == 1: STATE['cal'] = bytearray()
             if m[1] == 0: STATE['prog'] = bytearray()
+            if m[1] == 6: STATE['reader'] = bytearray()
             tx([0x71, m[1]])
         elif sid == 0x34:
             a = int.from_bytes(m[1:4], 'big'); n = int.from_bytes(m[5:8], 'big')
-            STATE['dl'] = 'cal' if a == 0x840000 else 'prog' if a == 0x280000 else None
+            STATE['dl'] = 'cal' if a == 0x840000 else 'prog' if a == 0x280000 else 'reader' if a == 0x060000 else None
             STATE['dlsize'] = n; LOG[-1] += f'   <- addr {a:#x} fmt {m[4]:#x} size {n:#x}'
             tx([0x74, 0xFF] if STATE['dl'] else [0x7F, 0x34, 0x31])
         elif sid == 0x36: STATE[STATE['dl']] += m[1:]; tx([0x76])
         elif sid == 0x37: tx([0x77])
-        elif sid == 0x11: tx([0x51])
+        elif sid == 0x11:
+            if len(m) > 1 and m[1] == 0x90: STATE['in_reader'] = False; tx([0x51, 0x90])
+            else:
+                STATE['in_reader'] = len(STATE['reader']) == 0x14C8; STATE['sec'] = False; tx([0x51])
         else: tx([0x7F, sid, 0x11])
 
 def report():

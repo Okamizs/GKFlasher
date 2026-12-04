@@ -3,3 +3,4 @@ __pycache__
 *.bin
 gkbus
 /build/
+sim2k141_reader.bin

@@ -189,6 +189,69 @@ def cli_flash_layout (ecu, payloads: dict) -> None:
 		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
 	print('[*] Done! Key off for 10 seconds before starting.')
 
+def cli_read_with_reader (ecu, reader_filename: str, output_filename: str = None) -> None:
+	'''
+	SIM2K-141 full read. The stock firmware doesn't serve ReadMemoryByAddress, so - like the
+	factory tool - load a reader into the ECU first, reset into it and read 0x000000-0x200000:
+	  31 06 / 34 06 00 00 00 <size24> / 36... / 37 / 11 01 / 81 / 10 85 / 23 aaaaaa FE ... / 11 90
+	The reader is not part of GKFlasher: pass the 5320-byte block captured from your own tool
+	(the _dl1.bin a flash_sniff capture of a read produces) with --sim2k-reader.
+	'''
+	import types
+	reader_filename = reader_filename or 'sim2k141_reader.bin'
+	try:
+		reader = open(reader_filename, 'rb').read()
+	except FileNotFoundError:
+		print('[!] Reader not found: {} (use --sim2k-reader FILE)'.format(reader_filename))
+		return
+	if len(reader) != 0x14C8 or reader[:4] != bytes.fromhex('5AA556C9'):
+		print('[!] {} doesn\'t look like the SIM2K-141 reader (expected 5320 bytes starting 5A A5 56 C9)'.format(reader_filename))
+		return
+
+	size = ecu.get_eeprom_size_bytes()
+	try:
+		cal_id = strip(bytes(ecu.bus.execute(kwp2000.commands.ReadEcuIdentification(0x8E)).get_data())[1:].decode('ascii', 'replace'))
+	except kwp2000.Kwp2000NegativeResponseException:
+		cal_id = 'SIM2K141'
+	output_filename = output_filename or '{}_{}.bin'.format(cal_id, datetime.now().strftime('%Y-%m-%d_%H%M'))
+
+	ecu.bus._stop_keepalive()
+	ecu.bus.transport.set_timeout(12)
+	print('[*] Start routine 0x06 (prepare reader download)')
+	ecu.bus.execute(kwp2000.commands.StartRoutineByLocalIdentifier(0x06))
+	print('[*] Loading the reader ({} bytes)'.format(len(reader)))
+	write_memory(ecu, reader, 0x060000, len(reader))
+	print('[*] ECU reset into the reader')
+	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+	time.sleep(1.0)
+	ecu.bus.execute(kwp2000.commands.StartCommunication())
+	ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
+	ecu.bus.transport.set_timeout(KWP_RESPONSE_TIMEOUT)
+
+	print('[*] Reading 0x000000 to {}'.format(hex(size)))
+	image = bytearray()
+	started_at = time.monotonic()
+	with alive_bar(size, unit='B') as bar:
+		for address in range(0, size, 254):
+			chunk = min(254, size - address)
+			try:
+				image += ecu.read_memory_by_address(offset=address, size=chunk)
+			except (kwp2000.Kwp2000Exception, TimeoutException) as e:
+				print('[!] Read failed at {}: {}. Nothing saved. Key off 10 s and try again.'.format(hex(address), e))
+				return
+			bar(chunk)
+
+	with open(output_filename, 'wb') as file:
+		file.write(bytes(image))
+	print(transfer_summary('Read', len(image), started_at))
+	print('[*] Saved to {}'.format(os.path.abspath(output_filename)))
+	print('[*] Leaving the reader (11 90)')
+	try:
+		ecu.bus.execute(kwp2000.commands.ECUReset(types.SimpleNamespace(value=0x90)))
+	except (kwp2000.Kwp2000Exception, TimeoutException):
+		pass
+	print('[*] Done! Key off for 10 seconds before starting.')
+
 def cli_clear_adaptive_values (ecu):
 	print('[*] Clearing adaptive values.. ', end='')
 	ecu.clear_adaptive_values()
@@ -248,6 +311,7 @@ def load_arguments ():
 	parser.add_argument('-s', '--address-start', help='Offset to start reading/flashing from.', type=lambda x: int(x,0))
 	parser.add_argument('-e', '--address-stop', help='Offset to stop reading/flashing at.', type=lambda x: int(x,0))
 	parser.add_argument('-c', '--config', help='Config filename', default='gkflasher.yml')
+	parser.add_argument('--sim2k-reader', help='SIM2K-141: reader block (5320 bytes) to load before a read', default=None)
 	parser.add_argument('-v', '--verbose', action='count', default=0)
 	parser.add_argument('--immo', action='store_true')
 	parser.add_argument('--rsw-boot1', help='Flash Boot1 using RSW bootstrap')
@@ -535,9 +599,7 @@ def main(bus: kwp2000.Kwp2000Protocol, args):
 		except kwp2000.Kwp2000NegativeResponseException:
 			pass
 		if args.read or args.read_calibration or args.read_program:
-			print('[!] Reading is not supported on {} yet: the stock firmware does not serve '
-				'ReadMemoryByAddress. Use PCMflash to read for now.'.format(ecu.get_name()))
-			return
+			return cli_read_with_reader(ecu, args.sim2k_reader, args.output)
 	else:
 		print('[*] Trying to find calibration..')
 
