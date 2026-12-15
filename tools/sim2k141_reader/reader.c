@@ -140,7 +140,12 @@ static void negative(uint8_t sid, uint8_t code)
 void reader_main(void)
 {
 	kick();
-	erase_staging();
+	/* If the erase fails, put the flash back in read mode (F0) and try again. Should it still fail,
+	   GKFlasher notices after 11 90: the ECU then restarts into this reader instead of its program. */
+	for (int attempt = 0; attempt < 3 && !erase_staging(); attempt++) {
+		R32(STAGING) = 0xF0;
+		kick();
+	}
 	R32(PLPRCRK) = 0x55CCAA33;                   /* unlock, then set the clock the CAN timing expects */
 	R32(PLPRCR) = 0x00D040C0;
 	can_init();

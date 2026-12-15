@@ -48,3 +48,8 @@ Requests are single frames. Replies longer than 7 bytes are sent as FF + CFs aft
 | anything else | `7F <sid> 11` |
 
 A full read is 8257 x `23 aaaaaa FE` from 0x000000 to 0x200000, then `11 90`.
+
+## Bundled build
+`tools/sim2k141_reader/sim2k141_open_reader.bin`, 3172 bytes, SHA-256 `8e7b99b30c9afdb8b820ce7b8a78fd48b026be1c11a6453e915f7ef956b977d8`
+(gcc-powerpc-linux-gnu 13, `build.sh`). If its staging erase fails it puts the flash back in read
+mode (`F0`) and retries, up to 3 times. GKFlasher's check after `11 90` catches a persistent failure.

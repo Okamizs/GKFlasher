@@ -7,6 +7,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = []
 STATE = {'cal': bytearray(), 'prog': bytearray(), 'reader': bytearray(), 'dl': None, 'sec': False, 'session': 0x81, 'in_reader': False, 'pre': bytearray(), 'lock_until': 0, 'resets': 0}
 IMAGE = open(os.environ['IMG'], 'rb').read()
+# failure modes for testing GKFlasher's error handling:
+#   SIM_STUCK=1        the reader can't erase its staging copy: after 11 90 the ECU starts the reader again
+#   SIM_NO_READER=1    the reader never answers after the reset into it
+#   SIM_DROP_AFTER=N   the ECU stops answering after N TransferData blocks of the program download
+FAIL = {k: int(os.environ.get(k, '0')) for k in ('SIM_STUCK', 'SIM_NO_READER', 'SIM_DROP_AFTER')}
 
 def key(seed):
     k = 0x9360
@@ -25,6 +30,9 @@ def ecu():
         if m is None: continue
         LOG.append(m[:8].hex(' ') + (' ...(%d)' % len(m) if len(m) > 8 else ''))
         sid = m[0]
+        if STATE.get('dead'): continue
+        if STATE['in_reader'] and sid not in (0x81, 0x10, 0x3E, 0x23, 0x11):
+            tx([0x7F, sid, 0x11]); continue                                   # a reader knows only these
         if sid == 0x81: tx([0xC1, 0x43, 0x4C])
         elif sid == 0x10: STATE['session'] = m[1]; tx([0x50, m[1]])
         elif sid == 0x3E: tx([0x7E]) if len(m) < 2 or m[1] != 0x80 else None
@@ -54,13 +62,18 @@ def ecu():
             STATE['dl'] = 'cal' if a == 0x840000 else 'prog' if a == 0x280000 else (('pre' if n == 0x1FFC0 else 'reader') if a == 0x060000 else None)
             STATE['dlsize'] = n; LOG[-1] += f'   <- addr {a:#x} fmt {m[4]:#x} size {n:#x}'
             tx([0x74, 0xFF] if STATE['dl'] else [0x7F, 0x34, 0x31])
-        elif sid == 0x36: STATE[STATE['dl']] += m[1:]; tx([0x76])
+        elif sid == 0x36:
+            STATE[STATE['dl']] += m[1:]
+            if FAIL['SIM_DROP_AFTER'] and STATE['dl'] == 'prog' and len(STATE['prog']) >= 254 * FAIL['SIM_DROP_AFTER']:
+                STATE['dead'] = True; continue
+            tx([0x76])
         elif sid == 0x37: tx([0x77])
         elif sid == 0x11:
-            if len(m) > 1 and m[1] == 0x90: STATE['in_reader'] = False; tx([0x51, 0x90])
+            if len(m) > 1 and m[1] == 0x90: STATE['in_reader'] = bool(FAIL['SIM_STUCK']); tx([0x51, 0x90])
             else:
                 STATE['in_reader'] = STATE['dl'] == 'reader' and STATE['reader'][0x3C:0x40] == bytes.fromhex('5AA556C9')
                 STATE['sec'] = False; STATE['resets'] += 1; STATE['lock_until'] = time.time() + 4; tx([0x51])
+                if STATE['in_reader'] and FAIL['SIM_NO_READER']: STATE['dead'] = True
         else: tx([0x7F, sid, 0x11])
 
 def report():

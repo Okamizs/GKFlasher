@@ -719,6 +719,15 @@ class Ui(QtWidgets.QMainWindow):
 		except TimeoutException: 
 			pass # response is not guaranteed
 
+	def _refuse_on_sim2k141 (self, ecu: ECU, operation: str, log_callback) -> None:
+		'''
+		These operations send SIMK routine / IO ids (immobilizer 0x12-0x26, adaptive values).
+		What those ids do on a SIM2K-141 is unknown, so don't send them there.
+		'''
+		if sim2k141.is_sim2k141(ecu):
+			self.disconnect_ecu(ecu)
+			raise RuntimeError('{} is not supported on the SIM2K-141 (its routine ids are SIMK ones). Nothing was sent.'.format(operation))
+
 	def gui_flash_sim2k141 (self, ecu: ECU, eeprom: bytes, payloads: dict, flash_calibration: bool, log_callback, progress_callback):
 		'''SIM2K-141: refuse a wrong calibration CRC (the ECU would not verify it), then write.'''
 		if flash_calibration:
@@ -756,6 +765,9 @@ class Ui(QtWidgets.QMainWindow):
 		with open(output_filename, 'wb') as file:
 			file.write(image)
 		log_callback.emit('[*] Saved to {}'.format(os.path.abspath(output_filename)))
+		if not getattr(ecu, 'sim2k141_back_to_normal', True):
+			raise RuntimeError('Saved to {}, but the ECU did not come back to its normal program. Key off for 10 '
+				'seconds, key on, and run Identify ECU.'.format(os.path.abspath(output_filename)))
 		log_callback.emit('[*] Done! Key off for 10 seconds before starting.')
 		self.send_notification('Reading finished', 'Saved to {}'.format(os.path.abspath(output_filename)))
 
@@ -1066,6 +1078,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Clear adaptive values', log_callback)
 
 		log_callback.emit('[*] Clearing adaptive values.. ')
 		ecu.clear_adaptive_values()
@@ -1078,6 +1091,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Immobilizer information', log_callback)
 		
 		log_callback.emit('[*] Querying additional parameters,  this might take a few seconds..')
 
@@ -1106,6 +1120,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Reset immobilizer', log_callback)
 
 		log_callback.emit('[*] Starting default diagnostic session...')
 		ecu.bus.execute(ecu.get_desired_baudrate().session_command(DiagnosticSession.DEFAULT))
@@ -1168,6 +1183,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Activate limp-home', log_callback)
 		
 		log_callback.emit('[*] Starting default diagnostic session...')
 		ecu.bus.execute(ecu.get_desired_baudrate().session_command(DiagnosticSession.DEFAULT))
@@ -1227,6 +1243,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Neutralize SMARTRA', log_callback)
 
 		log_callback.emit('[*] Starting default diagnostic session...')
 		ecu.bus.execute(ecu.get_desired_baudrate().session_command(DiagnosticSession.DEFAULT))
@@ -1297,6 +1314,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Teach keys', log_callback)
 
 		log_callback.emit('[*] Starting default diagnostic session...')
 		ecu.bus.execute(ecu.get_desired_baudrate().session_command(DiagnosticSession.DEFAULT))
@@ -1380,6 +1398,7 @@ class Ui(QtWidgets.QMainWindow):
 		if (ecu == False):
 			self._close_bus(log_callback)
 			return
+		self._refuse_on_sim2k141(ecu, 'Change limp-home password', log_callback)
 
 		log_callback.emit('[*] Starting limp home password teaching...')
 		

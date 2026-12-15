@@ -239,9 +239,6 @@ def sim2k141_offsets(payload):
         {'name': 'Calibration CRC-32 (low word)', 'cks_address': crc['address'] + 2}]}
 
 def detect_offsets(payload):
-    sim2k = sim2k141_offsets(payload)
-    if sim2k is not None:
-        return sim2k
     for cks_type in cks_types:
         if payload[cks_type['identification_flag_address']:cks_type['identification_flag_address']+2] != b'OK':
             continue
@@ -262,7 +259,8 @@ def detect_offsets(payload):
 
         return fresh_type
 
-    return None
+    # only when no SIMK layout matched: SIM2K-141 is recognised by size and its CRC header
+    return sim2k141_offsets(payload)
 
 def correct_checksum (filename):
 	print('[*] Reading {}'.format(filename))

@@ -26,6 +26,21 @@ READER_ADDRESS = 0x060000
 DEFAULT_READER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 	'tools', 'sim2k141_reader', 'sim2k141_open_reader.bin')
 READ_BLOCK = 0xFE
+NORMAL_PROGRAM_ID = b'KR772852'      # ReadEcuIdentification 0x8C of the stock bootloader/program
+
+
+def _describe (e: BaseException) -> str:
+	return str(e) or type(e).__name__     # gkbus timeouts carry no message
+
+class FlashInterrupted (RuntimeError):
+	'''Raised when a write stops after something on the ECU was erased.'''
+
+class ReaderNotResponding (RuntimeError):
+	'''Raised when the ECU doesn't answer after the reset into the reader block.'''
+
+RECOVERY = ('Do NOT start the engine and do NOT turn the key off. Keep the battery charger on and flash '
+	'again right away (a full flash of your stock read if unsure). The bootloader stays in charge '
+	'while the program is incomplete, so a new flash - GKFlasher or PCMflash - recovers it.')
 
 
 def is_sim2k141 (ecu) -> bool:
@@ -51,6 +66,10 @@ def crc32 (data, crc: int = 0) -> int:
 		crc = ((crc << 8) & 0xFFFFFFFF) ^ table[((crc >> 24) ^ byte) & 0xFF]
 	return crc
 
+CAL_ADDRESS = 0x840000        # ECU address of the calibration = file 0x40000 in a full image
+CAL_SIZE = 0x1CC00
+IMAGE_SIZE = 0x200000
+
 def _regions_at (payload, offset):
 	if offset + 4 > len(payload):
 		return None
@@ -60,7 +79,10 @@ def _regions_at (payload, offset):
 	regions = []
 	for index in range(count):
 		start, end = struct.unpack_from('>II', payload, offset + 4 + index * 8)
-		if not (0x800000 <= start < end < 0x900000):
+		# every region must lie inside the calibration, in order, without overlapping
+		if not (CAL_ADDRESS <= start <= end < CAL_ADDRESS + CAL_SIZE):
+			return None
+		if regions and start <= regions[-1][1]:
 			return None
 		regions.append((start, end))
 	return regions
@@ -68,25 +90,23 @@ def _regions_at (payload, offset):
 def calibration_checksum (payload):
 	'''
 	Returns {'address', 'stored', 'computed', 'regions'} for a SIM2K-141 image, or None when the
-	payload has no SIM2K-141 calibration header (so other checksum types can be tried).
+	payload isn't one (so other checksum types can be tried). Only two shapes are accepted: a full
+	2 MiB image (calibration at 0x40000) or a calibration-only file of exactly 0x1CC00 bytes.
 	'''
-	for part in (0x40000, 0x0):
-		regions = _regions_at(payload, part + 0x1C8)
-		if not regions:
-			continue
-		base = regions[0][0]
-		crc = 0
-		file_regions = []
-		for start, end in regions:
-			file_start, file_end = part + start - base, part + end - base + 1
-			if file_start < 0 or file_end > len(payload):
-				break
-			crc = crc32(payload[file_start:file_end], crc)
-			file_regions.append((file_start, file_end))
-		else:
-			return {'address': part + 0x1C4, 'stored': struct.unpack_from('>I', payload, part + 0x1C4)[0],
-				'computed': crc, 'regions': file_regions}
-	return None
+	part = {IMAGE_SIZE: 0x40000, CAL_SIZE: 0x0}.get(len(payload))
+	if part is None:
+		return None
+	regions = _regions_at(payload, part + 0x1C8)
+	if not regions or regions[0][0] != CAL_ADDRESS:
+		return None
+	crc = 0
+	file_regions = []
+	for start, end in regions:
+		file_start, file_end = part + start - CAL_ADDRESS, part + end - CAL_ADDRESS + 1
+		crc = crc32(payload[file_start:file_end], crc)
+		file_regions.append((file_start, file_end))
+	return {'address': part + 0x1C4, 'stored': struct.unpack_from('>I', payload, part + 0x1C4)[0],
+		'computed': crc, 'regions': file_regions}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -125,6 +145,17 @@ def flash (ecu, payloads: dict, log, progress_callback=None) -> bool:
 	prepare_write_memory(), stopped the keepalive and raised the timeout. Returns True when the
 	ECU verified the blocks.
 	'''
+	try:
+		return _flash(ecu, payloads, log, progress_callback)
+	except FlashInterrupted:
+		raise
+	except Exception as e:
+		# anything after the first erase routine may leave the ECU without a complete program
+		log('[!] Flashing stopped part-way: {}'.format(_describe(e)))
+		log('[!] ' + RECOVERY)
+		raise FlashInterrupted('Flashing stopped part-way ({}). {}'.format(_describe(e), RECOVERY)) from e
+
+def _flash (ecu, payloads: dict, log, progress_callback=None) -> bool:
 	layout = ecu.flash_layout
 	started_at = time.monotonic()
 	written = 0
@@ -143,7 +174,10 @@ def flash (ecu, payloads: dict, log, progress_callback=None) -> bool:
 			# PCMflash saw both 71 02 and 7F 31 22 here and carried on in both cases
 			log('[*] Verify answered {} - continuing, as the factory tool does'.format(e))
 		log('[*] ECU reset, then log in again')
-		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+		try:
+			ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+		except TimeoutException:
+			pass  # the ECU may reset before it answers; relogin() waits for it either way
 		relogin(ecu, log)
 
 	for name in ('program', 'calibration'):
@@ -229,10 +263,11 @@ def read (ecu, log, progress_callback=None, reader_filename: str | None = None,
 	log('[*] Loading the reader')
 	write_memory(ecu, reader, READER_ADDRESS, len(reader))
 	log('[*] ECU reset into the reader')
-	ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
-	time.sleep(1.0)
-	ecu.bus.execute(kwp2000.commands.StartCommunication())
-	ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
+	try:
+		ecu.bus.execute(kwp2000.commands.ECUReset(kwp2000.enums.ResetMode.POWER_ON_RESET))
+	except TimeoutException:
+		pass  # the ECU may reset before it answers
+	_connect_reader(ecu, log)
 	ecu.bus.transport.set_timeout(KWP_RESPONSE_TIMEOUT)
 
 	log('[*] Reading from {} to {}'.format(hex(address_start), hex(address_stop)))
@@ -255,4 +290,49 @@ def read (ecu, log, progress_callback=None, reader_filename: str | None = None,
 		ecu.bus.execute(kwp2000.commands.ECUReset(types.SimpleNamespace(value=0x90)))
 	except (kwp2000.Kwp2000Exception, TimeoutException):
 		pass
+	ecu.sim2k141_back_to_normal = back_to_normal_program(ecu, log)
 	return bytes(image)
+
+def _connect_reader (ecu, log, timeout: float = 8.0) -> None:
+	'''81 / 10 85 to the freshly started reader, retried while it boots.'''
+	ecu.bus.transport.set_timeout(1.5)
+	deadline = time.monotonic() + timeout
+	time.sleep(1.0)
+	while True:
+		try:
+			ecu.bus.execute(kwp2000.commands.StartCommunication())
+			ecu.bus.execute(kwp2000.commands.StartDiagnosticSession(kwp2000.enums.DiagnosticSession.FLASH_REPROGRAMMING))
+			return
+		except (kwp2000.Kwp2000Exception, TimeoutException) as e:
+			if time.monotonic() > deadline:
+				message = ('The ECU did not answer after the reset into the reader ({}). Turn the key off for 10 '
+					'seconds, then on, and run Identify ECU. If the ECU still doesn\'t answer, it is stuck in '
+					'the reader and needs a bench recovery.').format(_describe(e))
+				log('[!] ' + message)
+				raise ReaderNotResponding(message) from e
+			time.sleep(0.5)
+
+def back_to_normal_program (ecu, log, timeout: float = 10.0) -> bool:
+	'''
+	After 11 90: make sure the ECU restarted into its own program and not into the reader again
+	(which happens if the reader couldn't erase its staging copy). The stock firmware answers
+	ReadEcuIdentification 0x8C; a reader doesn't know that service.
+	'''
+	ecu.bus.transport.set_timeout(1.5)
+	deadline = time.monotonic() + timeout
+	time.sleep(1.5)
+	last = None
+	while time.monotonic() < deadline:
+		try:
+			data = bytes(ecu.bus.execute(kwp2000.commands.ReadEcuIdentification(0x8C)).get_data())[1:]
+			if data.startswith(NORMAL_PROGRAM_ID):
+				log('[*] The ECU is back in its normal program')
+				return True
+			last = 'unexpected identification {}'.format(data[:16])
+		except (kwp2000.Kwp2000Exception, TimeoutException) as e:
+			last = _describe(e)
+		time.sleep(1.0)
+	log('[!] The ECU did not come back to its normal program after the read ({}).'.format(last))
+	log('[!] Turn the key off for 10 seconds, then on, and run Identify ECU. If it still doesn\'t identify, '
+		'the reader could not erase its staging copy and the ECU keeps starting it.')
+	return False

@@ -167,7 +167,12 @@ def cli_flash_eeprom (ecu, input_filename, flash_calibration=True, flash_program
 	
 def cli_flash_layout (ecu, payloads: dict) -> None:
 	'''SIM2K-141: write with the ECU's explicit download layout (flasher/sim2k141.py).'''
-	sim2k141.flash(ecu, payloads, log=print)
+	try:
+		verified = sim2k141.flash(ecu, payloads, log=print)
+	except sim2k141.FlashInterrupted:
+		sys.exit(2)  # the recovery steps are already printed
+	if not verified:
+		sys.exit(2)
 
 def cli_read_with_reader (ecu, reader_filename: str, output_filename: str = None) -> None:
 	'''
@@ -182,12 +187,17 @@ def cli_read_with_reader (ecu, reader_filename: str, output_filename: str = None
 		print('[!] {}'.format(e))
 		return
 	output_filename = output_filename or sim2k141.default_filename(ecu)
-	image = sim2k141.read(ecu, log=print, reader_filename=reader_filename)
+	try:
+		image = sim2k141.read(ecu, log=print, reader_filename=reader_filename)
+	except sim2k141.ReaderNotResponding:
+		sys.exit(2)  # the next steps are already printed
 	if image is None:
-		return
+		sys.exit(2)
 	with open(output_filename, 'wb') as file:
 		file.write(image)
 	print('[*] Saved to {}'.format(os.path.abspath(output_filename)))
+	if not getattr(ecu, 'sim2k141_back_to_normal', True):
+		sys.exit(2)
 	print('[*] Done! Key off for 10 seconds before starting.')
 
 def cli_clear_adaptive_values (ecu):
@@ -528,6 +538,11 @@ def main(bus: kwp2000.Kwp2000Protocol, args):
 		except kwp2000.Kwp2000NegativeResponseException:
 			if (input('[!] Failed! Do you want to continue? [y/n]: ') != 'y'):
 				return
+
+	if getattr(ecu, 'flash_layout', None) is not None and (args.immo or args.clear_adaptive_values):
+		# SIMK routine / IO ids; what they do on a SIM2K-141 is unknown, so don't send them
+		print('[!] --immo and --clear-adaptive-values are not supported on the SIM2K-141. Nothing was sent.')
+		return
 
 	if (args.immo):
 		return cli_immo(ecu)
